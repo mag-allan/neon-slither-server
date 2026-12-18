@@ -289,4 +289,176 @@ wss.on('connection', (ws) => {
         if (msg.type === 'spawn') {
             const worldSize = getWorldSize(activeRoom.arenaSize);
             player.name = String(msg.name || player.name).slice(0, 15);
-            player.skinId = msg.skinId || player.skinId
+            player.skinId = msg.skinId || player.skinId;
+            player.x = (Math.random() - 0.5) * (worldSize * 0.65);
+            player.y = (Math.random() - 0.5) * (worldSize * 0.65);
+            player.angle = Math.random() * Math.PI * 2;
+            player.targetAngle = player.angle;
+            player.length = INITIAL_LENGTH;
+            player.boosting = false;
+            player.alive = true;
+            player.kills = 0;
+            player.segments = generateSegments(player.x, player.y, player.angle, INITIAL_LENGTH);
+        }
+
+        if (msg.type === 'input' && player.alive) {
+            if (typeof msg.targetAngle === 'number' && isFinite(msg.targetAngle)) {
+                player.targetAngle = msg.targetAngle;
+            }
+            player.boosting = !!msg.boosting;
+        }
+
+        if (msg.type === 'leave_arena') {
+            player.alive = false;
+        }
+    });
+
+    ws.on('close', () => {
+        if (activeRoom) {
+            activeRoom.players.delete(clientId);
+            if (activeRoom.players.size === 0 && !activeRoom.id.startsWith('PUBLIC-')) {
+                rooms.delete(activeRoom.id);
+            }
+        }
+    });
+});
+
+setInterval(() => {
+    const dt = TICK_MS / 1000;
+
+    for (const room of rooms.values()) {
+        if (room.players.size === 0) continue;
+
+        const worldSize = getWorldSize(room.arenaSize);
+        const halfWorld = worldSize / 2;
+
+        const targetOrbs = room.arenaSize === 'massive' ? 950 : (room.arenaSize === 'compact' ? 160 : 340);
+        while (room.orbs.length < targetOrbs) spawnOrb(room);
+
+        const targetBots = room.botFill ? Math.max(0, (room.arenaSize === 'massive' ? 30 : 12) - room.players.size) : 0;
+        while (room.bots.length < targetBots) room.bots.push(createBot(room, room.bots.length));
+        while (room.bots.length > targetBots) room.bots.pop();
+
+        for (const p of room.players.values()) {
+            if (!p.alive) continue;
+            p.angle = steerTowards(p.angle, p.targetAngle, TURN_SPEED * 1.15 * dt);
+            updateSnakePhysics(room, p, dt);
+
+            if (Math.abs(p.x) >= halfWorld || Math.abs(p.y) >= halfWorld) {
+                eliminateSnake(room, p, null);
+            }
+        }
+
+        for (let i = room.bots.length - 1; i >= 0; i--) {
+            const bot = room.bots[i];
+            bot.aiTimer -= dt;
+            if (bot.aiTimer <= 0) {
+                bot.aiTimer = 0.2;
+                if (Math.abs(bot.x) > halfWorld - 280 || Math.abs(bot.y) > halfWorld - 280) {
+                    bot.targetAngle = Math.atan2(-bot.y, -bot.x);
+                } else if (Math.random() < 0.35) {
+                    bot.targetAngle = normalizeAngle(bot.angle + (Math.random() - 0.5) * 1.4);
+                }
+            }
+            bot.angle = steerTowards(bot.angle, bot.targetAngle, TURN_SPEED * dt);
+            updateSnakePhysics(room, bot, dt);
+
+            if (Math.abs(bot.x) >= halfWorld || Math.abs(bot.y) >= halfWorld) {
+                eliminateSnake(room, bot, null);
+                room.bots.splice(i, 1);
+            }
+        }
+
+        const activeSnakes = [];
+        for (const p of room.players.values()) if (p.alive) activeSnakes.push(p);
+        for (const b of room.bots) if (b.alive) activeSnakes.push(b);
+
+        for (const snake of activeSnakes) {
+            if (!snake.alive) continue;
+            const headR = getSnakeRadius(snake.length) * 0.82;
+
+            for (const other of activeSnakes) {
+                if (other.id === snake.id || !other.alive) continue;
+                if (Math.abs(snake.x - other.x) > 1200 || Math.abs(snake.y - other.y) > 1200) continue;
+
+                const bodyR = getSnakeRadius(other.length) * 0.88;
+                const hitDistSq = (headR + bodyR) * (headR + bodyR);
+
+                for (let s = 2; s < other.segments.length; s++) {
+                    const seg = other.segments[s];
+                    const dx = snake.x - seg.x;
+                    const dy = snake.y - seg.y;
+                    if (dx * dx + dy * dy < hitDistSq) {
+                        eliminateSnake(room, snake, other);
+                        if (snake.isBot) {
+                            const idx = room.bots.indexOf(snake);
+                            if (idx !== -1) room.bots.splice(idx, 1);
+                        }
+                        break;
+                    }
+                }
+                if (!snake.alive) break;
+            }
+        }
+
+        const leaderboard = activeSnakes
+            .map(s => ({ id: s.id, name: s.name, length: Math.floor(s.length), x: Math.round(s.x), y: Math.round(s.y), skinId: s.skinId }))
+            .sort((a, b) => b.length - a.length);
+
+        const roster = Array.from(room.players.values()).map(p => ({
+            id: p.id,
+            name: p.name,
+            skinId: p.skinId,
+            alive: p.alive
+        }));
+
+        for (const client of room.players.values()) {
+            const camX = client.alive ? client.x : 0;
+            const camY = client.alive ? client.y : 0;
+
+            const visibleSnakes = [];
+            for (const s of activeSnakes) {
+                if (Math.abs(s.x - camX) <= VIEWPORT_CULL_RADIUS && Math.abs(s.y - camY) <= VIEWPORT_CULL_RADIUS) {
+                    const step = Math.max(1, Math.floor(s.segments.length / 40));
+                    const trail = [];
+                    for (let i = 0; i < s.segments.length; i += step) {
+                        trail.push([Math.round(s.segments[i].x), Math.round(s.segments[i].y)]);
+                    }
+                    visibleSnakes.push({
+                        id: s.id,
+                        name: s.name,
+                        skinId: s.skinId,
+                        x: Math.round(s.x),
+                        y: Math.round(s.y),
+                        angle: Number(s.angle.toFixed(3)),
+                        length: Math.floor(s.length),
+                        boosting: s.boosting,
+                        trail
+                    });
+                }
+            }
+
+            const visibleOrbs = [];
+            for (const o of room.orbs) {
+                if (Math.abs(o.x - camX) <= VIEWPORT_CULL_RADIUS && Math.abs(o.y - camY) <= VIEWPORT_CULL_RADIUS) {
+                    visibleOrbs.push([o.id, o.x, o.y, o.radius, o.color, o.isDrop ? 1 : 0]);
+                }
+            }
+
+            sendJson(client.ws, {
+                type: 'state',
+                settings: { arenaSize: room.arenaSize, botFill: room.botFill },
+                snakes: visibleSnakes,
+                orbs: visibleOrbs,
+                leaderboard: leaderboard.slice(0, 10),
+                minimapDots: leaderboard.map(s => [s.id, s.x, s.y, s.skinId]),
+                totalLive: activeSnakes.length,
+                roster
+            });
+        }
+    }
+}, TICK_MS);
+
+server.listen(PORT, () => {
+    console.log(`Neon Slither 100+ Player Server running on port ${PORT}`);
+});
